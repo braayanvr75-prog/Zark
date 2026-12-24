@@ -1,0 +1,68 @@
+name: Build APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Locate project (unpack the .zip if sources are not committed)
+        run: |
+          if [ -f settings.gradle.kts ]; then
+            echo "PROJECT_DIR=$PWD" >> "$GITHUB_ENV"
+          else
+            archive=$(find . -maxdepth 1 -name '*.zip' | sort -V | tail -n 1)
+            test -n "$archive" || { echo "No project sources or .zip found"; exit 1; }
+            unzip -q "$archive" -d "$RUNNER_TEMP/project"
+            settings=$(find "$RUNNER_TEMP/project" -maxdepth 3 -name settings.gradle.kts | head -n 1)
+            test -n "$settings" || { echo "The .zip does not contain the project"; exit 1; }
+            echo "PROJECT_DIR=$(dirname "$settings")" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install NDK and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null || true
+          test -d "$ANDROID_HOME/ndk/$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 3.5.4 --locked
+
+      - name: Build Rust library
+        run: |
+          cd "$PROJECT_DIR/rust"
+          cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
+
+      - name: Build signed test APK
+        run: gradle -p "$PROJECT_DIR" assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zark-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
